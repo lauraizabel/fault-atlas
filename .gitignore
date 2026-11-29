@@ -1,0 +1,20 @@
+# Raw telemetry captures stay local until sanitized.
+captures/
+artifacts/raw/
+
+# Private experiment ground truth (never public).
+experiments/scenarios/private/
+
+# Secrets / local config
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# IDE
+.idea/

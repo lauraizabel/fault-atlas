@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Experiment 001 controller: baseline -> paymentUnreachable=on -> restore -> recovery.
+#
+# EXPERIMENT-CONTROL ONLY. This script knows the injected fault. Its outputs
+# (ground_truth.jsonl, manifest.json) are private and must never be given to the agent.
+#
+# Usage: experiments/run-001.sh --yes [--baseline-min N] [--fault-min N] [--recovery-min N]
+#        experiments/run-001.sh --dry-run   # preflight + capture of the last 5 min, no flag change
+#
+# The flag is restored by an EXIT trap on success, error or Ctrl-C.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/infra/upstream.env"
+FLAG=paymentUnreachable
+FAULT_VARIANT=on
+BASELINE_MIN=10 FAULT_MIN=10 RECOVERY_MIN=10
+CONFIRMED=0 DRY_RUN=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --yes) CONFIRMED=1 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --baseline-min) BASELINE_MIN=$2; shift ;;
+    --fault-min) FAULT_MIN=$2; shift ;;
+    --recovery-min) RECOVERY_MIN=$2; shift ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+[[ $CONFIRMED == 1 || $DRY_RUN == 1 ]] || { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+# Neutral ID: time + random suffix, no reference to the fault.
+RUN_ID="run-$(date -u +%Y%m%dT%H%M%SZ)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+OUT="$ROOT/captures/runs/$RUN_ID"
+mkdir -p "$OUT"
+
+log() { echo "$(now) $*" | tee -a "$OUT/controller.log"; }
+truth() { jq -nc --arg ts "$(now)" --arg event "$1" --arg detail "${2:-}" \
+  '{ts: $ts, event: $event, detail: $detail}' >> "$OUT/ground_truth.jsonl"; }
+pause_min() { log "waiting $1 min ($2)"; sleep $(( $1 * 60 )); }
+
+FAULT_ACTIVE=0
+cleanup() {
+  local rc=$?
+  if [[ $FAULT_ACTIVE == 1 ]]; then
+    log "restoring $FLAG (exit code $rc)"
+    if "$ROOT/infra/flag.sh" restore "$FLAG" | tee -a "$OUT/controller.log"; then
+      truth fault_restored "trap, exit=$rc"
+    else
+      log "RESTORE FAILED: run 'infra/flag.sh restore $FLAG' manually"
+    fi
+  fi
+  log "end of run $RUN_ID (exit $rc)"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+log "run $RUN_ID starting; output in $OUT"
+"$ROOT/infra/demo.sh" verify | tee -a "$OUT/controller.log"
+"$ROOT/infra/flag.sh" get "$FLAG" | tee -a "$OUT/controller.log"
+[[ "$("$ROOT/infra/flag.sh" get "$FLAG" | awk '/^flagd:/{print $2}')" == "$FLAG=off" ]] \
+  || { log "preflight failed: $FLAG is not off"; exit 1; }
+
+jq -n --arg run "$RUN_ID" --arg tag "$UPSTREAM_TAG" --arg commit "$UPSTREAM_COMMIT" \
+  --arg flag "$FLAG" --arg variant "$FAULT_VARIANT" \
+  --argjson b "$BASELINE_MIN" --argjson f "$FAULT_MIN" --argjson r "$RECOVERY_MIN" \
+  --argjson dry "$DRY_RUN" '{
+    run_id: $run, dry_run: ($dry == 1),
+    upstream: {tag: $tag, commit: $commit, mode: "minimal"},
+    deviations: ["product-catalog GOMEMLIMIT=48MiB, memory 64M (infra/compose.fault-atlas.yaml)"],
+    load: {generator: "upstream locust, 5 users, autostart"},
+    fault: {flag: $flag, variant: $variant},
+    planned_minutes: {baseline: $b, fault: $f, recovery: $r}
+  }' > "$OUT/manifest.json"
+
+if [[ $DRY_RUN == 1 ]]; then
+  start=$(date -u -d '-5 min' +%Y-%m-%dT%H:%M:%SZ)
+  "$ROOT/experiments/capture.sh" "$OUT/capture" "$start" "$(now)" | tee -a "$OUT/controller.log"
+  log "dry run complete; flag untouched"
+  exit 0
+fi
+
+T0=$(now); truth baseline_start
+pause_min "$BASELINE_MIN" baseline
+
+FAULT_ACTIVE=1
+truth fault_on_requested "$FLAG=$FAULT_VARIANT"
+"$ROOT/infra/flag.sh" set "$FLAG" "$FAULT_VARIANT" | tee -a "$OUT/controller.log"
+truth fault_on_confirmed "$FLAG=$FAULT_VARIANT"
+pause_min "$FAULT_MIN" fault
+
+"$ROOT/infra/flag.sh" restore "$FLAG" | tee -a "$OUT/controller.log"
+FAULT_ACTIVE=0
+truth fault_restored "normal"
+pause_min "$RECOVERY_MIN" recovery
+truth recovery_end
+
+"$ROOT/experiments/capture.sh" "$OUT/capture" "$T0" "$(now)" | tee -a "$OUT/controller.log"
+"$ROOT/infra/demo.sh" verify | tee -a "$OUT/controller.log"
+log "run complete"

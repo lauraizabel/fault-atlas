@@ -1,0 +1,91 @@
+# Fault Atlas isolation override for the upstream OpenTelemetry Demo 3.1.0
+# minimal mode (compose.yaml + compose.observability.yaml + compose.extras.yaml).
+#
+# Why: upstream publishes almost every port without a host IP, i.e. on
+# 0.0.0.0 — including the Envoy admin (10000), Prometheus (9090), the flag UI
+# (via 8080/feature) and ~20 internal services on ephemeral host ports.
+# On Fedora, Docker-published ports bypass firewalld zones, so a host firewall
+# is not a sufficient control.
+#
+# Policy: reset every port list, then publish only what humans or the future
+# host-based investigator need, bound to loopback. Services talk to each other
+# over the Compose network, which needs no published ports.
+#
+# `!reset` / `!override` require Compose >= 2.24. infra/demo.sh `check-ports`
+# fails if anything ends up published on a non-loopback address.
+# Only services present in minimal mode are listed; a service listed here but
+# absent from the base files would be created as an incomplete service.
+
+services:
+  # --- Published on loopback -------------------------------------------------
+  frontend-proxy:
+    # Store UI, /jaeger/ui, /grafana, /loadgen and /feature (flag UI).
+    # Envoy admin (10000) intentionally NOT published.
+    ports: !override
+      - "127.0.0.1:8080:8080"
+  prometheus:
+    # Read-only metrics API for the future telemetry adapter.
+    ports: !override
+      - "127.0.0.1:9090:9090"
+  jaeger:
+    # Jaeger query UI/API for the future telemetry adapter.
+    # OTLP 4317 on jaeger is internal (collector -> jaeger) and not published.
+    ports: !override
+      - "127.0.0.1:16686:16686"
+  opensearch:
+    # Logs index (otel-logs-*) for the future telemetry adapter.
+    ports: !override
+      - "127.0.0.1:9200:9200"
+
+  # --- Internal only (no host ports) -----------------------------------------
+  ad:
+    ports: !reset []
+  astronomy-db:
+    ports: !reset []
+  cart:
+    ports: !reset []
+  checkout:
+    ports: !reset []
+  currency:
+    ports: !reset []
+  email:
+    ports: !reset []
+  flagd:
+    ports: !reset []
+  flagd-ui:
+    ports: !reset []
+  frontend:
+    ports: !reset []
+  grafana:
+    ports: !reset []
+  image-provider:
+    ports: !reset []
+  load-generator:
+    ports: !reset []
+  otel-collector:
+    ports: !reset []
+  payment:
+    ports: !reset []
+  product-catalog:
+    ports: !reset []
+    # DEVIATION FROM UPSTREAM (2026-11-29). Upstream: GOMEMLIMIT=16MiB, limit 20M.
+    # Observed at first start: go_memory_used_bytes 17.09 MB > go_memory_limit_bytes
+    # 16.78 MB, GC goal 4.8 MB, ~117% CPU, p50 2–3 s, persistent proxy 504s.
+    # Raised so the baseline is not confounded by GC thrash. See
+    # docs/experiments/001-payment-dependency.md §2.4–2.5.
+    environment:
+      - GOMEMLIMIT=48MiB
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+  quote:
+    ports: !reset []
+  recommendation:
+    ports: !reset []
+  shipping:
+    ports: !reset []
+  telemetry-docs:
+    ports: !reset []
+  valkey-cart:
+    ports: !reset []
