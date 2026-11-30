@@ -1,0 +1,1 @@
+"""Fault Atlas investigator."""
