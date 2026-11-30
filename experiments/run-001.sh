@@ -59,6 +59,9 @@ trap 'exit 130' INT TERM
 
 log "run $RUN_ID starting; output in $OUT"
 "$ROOT/infra/demo.sh" verify | tee -a "$OUT/controller.log"
+# Refuse to start on a thrashing lab (see experiment 001 §5): memory PSI full avg10 > 1%.
+"$ROOT/infra/pressure.sh" --fail-psi 1.0 | tee -a "$OUT/controller.log" \
+  || { log "preflight failed: container memory pressure above 1%"; exit 1; }
 "$ROOT/infra/flag.sh" get "$FLAG" | tee -a "$OUT/controller.log"
 [[ "$("$ROOT/infra/flag.sh" get "$FLAG" | awk '/^flagd:/{print $2}')" == "$FLAG=off" ]] \
   || { log "preflight failed: $FLAG is not off"; exit 1; }

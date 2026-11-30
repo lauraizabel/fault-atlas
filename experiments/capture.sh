@@ -37,17 +37,28 @@ for svc in checkout payment; do
     > "$OUT/traces/$svc.json"
 done
 
-# OpenSearch: logs for the services on the checkout path.
-jq -n --arg s "$START" --arg e "$END" '{
-  size: 2000,
-  sort: [{"@timestamp": "asc"}],
+# OpenSearch: ALL logs for the services on the checkout path, paginated with the scroll
+# API (a single search is capped by `size`; run 2 of experiment 001 had 6880 logs).
+# Output: one JSON document per line, {"_id": ..., ...source}.
+LOGS="$OUT/logs/checkout_payment_frontend.jsonl"
+: > "$LOGS"
+page="$(jq -n --arg s "$START" --arg e "$END" '{
+  size: 1000,
+  sort: ["_doc"],
   query: {bool: {filter: [
     {range: {"@timestamp": {gte: $s, lte: $e}}},
     {terms: {"resource.service.name.keyword": ["checkout", "payment", "frontend"]}}
   ]}}
-}' | curl -sf "$OPENSEARCH/otel-logs-*/_search" -H 'Content-Type: application/json' -d @- \
-  > "$OUT/logs/checkout_payment_frontend.json"
+}' | curl -sf "$OPENSEARCH/otel-logs-*/_search?scroll=1m" -H 'Content-Type: application/json' -d @-)"
+total="$(jq '.hits.total.value' <<<"$page")"
+while [[ "$(jq '.hits.hits | length' <<<"$page")" -gt 0 ]]; do
+  jq -c '.hits.hits[] | {_id} + ._source' <<<"$page" >> "$LOGS"
+  page="$(jq -n --arg id "$(jq -r '._scroll_id' <<<"$page")" '{scroll: "1m", scroll_id: $id}'     | curl -sf "$OPENSEARCH/_search/scroll" -H 'Content-Type: application/json' -d @-)"
+done
+curl -sf -X DELETE "$OPENSEARCH/_search/scroll" -H 'Content-Type: application/json'   -d "$(jq -n --arg id "$(jq -r '._scroll_id' <<<"$page")" '{scroll_id: $id}')" >/dev/null || true
+lines=$(wc -l < "$LOGS")
+[[ "$lines" -eq "$total" ]] || echo "warning: captured $lines logs but OpenSearch reported $total" >&2
 
 echo "captured $START .. $END -> $OUT"
 echo "  traces: checkout=$(jq '.data|length' "$OUT/traces/checkout.json") payment=$(jq '.data|length' "$OUT/traces/payment.json")"
-echo "  logs:   $(jq '.hits.hits|length' "$OUT/logs/checkout_payment_frontend.json") (total $(jq '.hits.total.value' "$OUT/logs/checkout_payment_frontend.json"))"
+echo "  logs:   $lines (OpenSearch total $total)"

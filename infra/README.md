@@ -20,9 +20,13 @@ infra/demo.sh check-ports   # render config, fail on any non-loopback port
 infra/demo.sh pull          # pull pinned images
 infra/demo.sh up            # verify + check-ports + start
 infra/demo.sh ps
+infra/pressure.sh           # per-container cgroup memory pressure / OOM kills
 infra/demo.sh stop          # stop, keep telemetry volumes
 infra/demo.sh down          # remove containers, network and volumes (telemetry lost)
 ```
+
+Upstream uses `restart: unless-stopped`: after a host reboot the stack starts again by
+itself unless it was stopped with `stop`/`down`.
 
 `down` is scoped to the `fault-atlas-demo` Compose project; it does not touch other
 containers on the engine. Export any captures **before** `down`.

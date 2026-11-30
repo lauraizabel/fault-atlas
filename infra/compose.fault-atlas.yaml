@@ -46,18 +46,42 @@ services:
     ports: !reset []
   checkout:
     ports: !reset []
+    # DEVIATION FROM UPSTREAM (2026-11-30). Container memory limit only, 20M -> 64M.
+    # GOMEMLIMIT stays at 16MiB (Go heap was not the problem: ~14 MB used).
+    # Evidence: cgroup at 19/20 MiB with 10.9 MiB file pages (its own binary),
+    # memory.events max=9067 in ~11 min, memory PSI full 3.8-5.6%, kernel OOM kill
+    # 2026-11-30T01:23:08Z. Latency inside checkout rose while callees stayed fast.
+    # See docs/experiments/001-payment-dependency.md §5.
+    deploy:
+      resources:
+        limits:
+          memory: 64M
   currency:
     ports: !reset []
   email:
     ports: !reset []
   flagd:
     ports: !reset []
+    # DEVIATION FROM UPSTREAM (2026-11-30). 75M -> 128M. On the checkout path
+    # (flag evaluation per order). Evidence: 74/75 MiB, memory.events max=5474,
+    # memory PSI full 1.5%. See experiment 001 §5.
+    deploy:
+      resources:
+        limits:
+          memory: 128M
   flagd-ui:
     ports: !reset []
   frontend:
     ports: !reset []
   grafana:
     ports: !reset []
+    # DEVIATION FROM UPSTREAM (2026-11-30). 175M -> 256M. Not on the request path,
+    # but reclaim churn adds host I/O pressure. Evidence: 174/175 MiB,
+    # memory.events max=183670 in ~11 min, memory PSI full 5.2%. See experiment 001 §5.
+    deploy:
+      resources:
+        limits:
+          memory: 256M
   image-provider:
     ports: !reset []
   load-generator:
