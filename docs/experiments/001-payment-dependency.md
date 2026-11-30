@@ -1,10 +1,9 @@
 # Experiment 001 — Checkout → payment dependency (`paymentUnreachable`)
 
-**Status:** fault reproduced and flag restored (run `run-20261129T221018Z-bd18ce`, §4).
-The fault signature is clear, but the run is **confounded**: checkout latency degraded
-before the fault from an unexplained cause, and the fault leaks resources that remained
-after the flag was restored (§4.4). A clean repeat is needed before this run is used for
-evaluation.
+**Status:** reproduced twice. **Run 2 (`run-20261130T015520Z-756e81`, §6) is the
+reference case**: clean baseline, clear fault signature, business-level recovery. Run 1
+(§4) is kept as a confounded example: its baseline was degraded by checkout memory
+thrash, diagnosed in §5.
 
 Environment: [`infra/`](../../infra/README.md), upstream `3.1.0` @
 `dedc0178918e260823323b8d95005a8cb924b007`, minimal mode, project `fault-atlas-demo`.
@@ -233,3 +232,133 @@ covers only one phase.
   of traffic visible: return explicit zero or no-data, never drop the series.
 - Resource signals such as `go_goroutine_count` and latency per span name are needed to
   detect leaks and incomplete recovery.
+
+## 5. Diagnosis of the checkout degradation and a clean baseline (observed)
+
+### 5.1 What happened after the run
+
+- The host rebooted around 01:16Z on 2026-11-30. All containers came back by themselves
+  because of the upstream `restart: unless-stopped` policy. The lab keeps running after a
+  reboot unless you run `infra/demo.sh stop` or `down`.
+- The kernel killed checkout once at 2026-11-30T01:23:08Z:
+  `Memory cgroup out of memory: Killed process … (checkout)`, `CONSTRAINT_MEMCG`.
+  `docker inspect` showed `OOMKilled=false`, because that flag resets when the container
+  restarts. Check `journalctl -k` for OOM history.
+- **Retracted hypothesis.** After the reboot, checkout had 77 goroutines because the
+  process had restarted. They did not drop because of a gRPC idle cleanup, as I had
+  suggested.
+
+### 5.2 Hypotheses tested
+
+| Hypothesis | Evidence | Verdict |
+| --- | --- | --- |
+| CPU throttling | cgroup `cpu.stat nr_throttled 0`, no cgroup CPU PSI | Rejected |
+| Go GC thrash (like product-catalog) | `go_memory_used_bytes` flat at ~13.8 MB < 16 MiB limit, including 22:00 when latency was fine | Rejected |
+| Container memory limit thrash | cgroup at 19/20 MiB, of which **10.9 MiB were file pages** (the binary) and 8 MiB anon. `memory.events max=9067` in ~11 min. Memory PSI `full` 3.8–5.6%. OOM kill at 01:23Z | **Supported** |
+
+Mechanism (the standard interpretation of these counters, not proven step by step): at
+its limit, the kernel reclaims the container's file-backed pages, including its own
+executable. Those pages are faulted back in from disk. The process stalls, so its client
+spans and timeouts get slower while the dependencies stay fast. This adds host I/O
+pressure (I/O PSI `full` avg60 was ~46% at 01:27Z). It explains why latency rose inside
+checkout before the fault in §4.4(1).
+
+The same audit (`infra/pressure.sh`, added for this) also flagged flagd (74/75 MiB, 5474
+limit hits, PSI 1.5%, on the checkout path) and grafana (174/175 MiB, 183,670 hits, PSI
+5.2%).
+
+### 5.3 Change and result
+
+Change in `infra/compose.fault-atlas.yaml`: container memory limits only. checkout
+20M → 64M (GOMEMLIMIT unchanged at 16MiB), flagd 75M → 128M, grafana 175M → 256M.
+The three services were recreated at 2026-11-30T01:31:53Z.
+
+Measured at 01:42:01Z (10 min later, `[5m]` windows):
+
+| Metric | Before (01:27Z) | After (01:42Z) |
+| --- | --- | --- |
+| checkout `PlaceOrder` p50 | 721 ms | **30 ms** (p95 48 ms) |
+| checkout client spans p50 (cart, catalog, currency, payment) | seconds (§4.4) | ~1 ms |
+| checkout / flagd limit hits; memory PSI full | 9067 / 5474; 3.8% / 1.5% | **0 / 0; 0% / 0%** |
+| checkout goroutines | — | 75 |
+| Server errors (frontend-proxy, frontend, checkout, payment, flagd) | — | 0 |
+| `Charge` calls `increase[5m]` (checkout / payment) | — | 13.75 / 16.25 |
+| Host load average (1 min); I/O PSI full avg60 | 16.3; ~46% | 2.1; 1.9% |
+| OOM kills since recreate | — | 0 |
+
+The latency figures match the 22:07Z baseline (§2.5). Remaining: grafana still hits its
+new limit (245/256 MiB, 6825 hits) with PSI 0. It is off the request path and accepted.
+quote (32/40 MiB, PSI 0) is also unchanged.
+
+### 5.4 Lessons for the experiment harness
+
+- The preflight should include `infra/pressure.sh --fail-psi <threshold>`, so a run does
+  not start on a thrashing lab.
+- After restoring the fault, check that recovery is complete for resources
+  (goroutines, cgroup pressure, latency per span name) as well as for error rate.
+- A clean repeat of the fault run starts from this baseline.
+
+## 6. Run 2 — clean repeat `run-20261130T015520Z-756e81` (observed, reference case)
+
+Preflight passed, including the new memory-pressure check. Controller exit code 0. The
+flag file matched the pinned revision afterwards.
+
+| Event (UTC, 2026-11-30) | Time |
+| --- | --- |
+| Baseline start | 01:55:20 |
+| Flag requested / confirmed `on` over OFREP | 02:05:20 / 02:05:22 |
+| Restored, confirmed `off` | 02:15:23 |
+| Recovery end / capture / verify | 02:25:23 / 02:25:25 |
+
+### 6.1 Metrics by phase
+
+Means of `rate(...[2m])` at a 30 s step. The fault and recovery windows exclude their
+first 2 minutes.
+
+| Series | Baseline | Fault | Recovery |
+| --- | --- | --- | --- |
+| checkout → `Charge` success /s | 0.056 | **0** | 0.052 |
+| checkout → `Charge` ERROR /s | 0 | **0.035** | 0 |
+| payment server `Charge` /s | 0.054 | **0** | 0.052 |
+| checkout `PlaceOrder` ERROR /s | 0 | **0.035** | 0 |
+| frontend `POST /api/checkout` ERROR /s (see 6.3) | 0 | 0.075 | 0 |
+| frontend-proxy server ERROR /s | 0 | 0.035 | 0 |
+| checkout server p50 (ms) | 30 | 3029 | 30 |
+| frontend / product-catalog / payment p50 (ms) | 2.2 / 1.5 / 1.0 | 2.1 / 1.4 / n/a | 2.0 / 1.4 / 1.1 |
+
+### 6.2 Evidence (same pattern as run 1, without the confounder)
+
+- 48 checkout traces captured. Of the checkout-side `Charge` client spans, 29 were OK and
+  19 were `UNAVAILABLE | name resolver error: produced zero addresses`.
+- Payment logs per phase: baseline 58, **fault 0**, recovery 58. Its server `Charge`
+  rate dropped to zero, with no errors and no OOM kills. Payment was idle, not failing.
+- There were 21 frontend `Checkout failed to place order` logs, all inside the fault
+  window. Their exception chain is the same as in §4.3.
+- Flag-label leakage: 19 `PlaceOrder` spans carry `paymentUnreachable=on`, matching the
+  19 failed charges exactly. `badAddress` appears nowhere (0 matches in traces and logs).
+- The checkout p50 rise to about 3 s comes from the failing `Charge` calls themselves.
+  Those spans took from 14 ms to several seconds in run 1. It is not a second cause.
+
+### 6.3 Data-quality findings for Phase 1
+
+- **Duplicate server spans in the frontend.** Every checkout trace has exactly 2
+  `POST /api/checkout` server spans, from two instrumentation layers. Frontend span-metric
+  counts are therefore about 2× the request count (0.075 vs 0.035 errors/s). Tools must
+  count requests at one layer, such as the checkout `PlaceOrder` server spans or proxy
+  access logs.
+- **Log volume.** The frontend emitted 6432 `API request completed` logs in 30 min, out of
+  6880 for checkout+payment+frontend. Run 1 captured only 387 logs for these services,
+  for reasons not investigated. `capture.sh` now paginates with the OpenSearch scroll API
+  and checks the count against the reported total. The run 2 logs were re-captured
+  (6880/6880). Agent log tools will need filtering and limits by design.
+
+### 6.4 Resource recovery is incomplete (observed)
+
+Checkout goroutines: 75–77 in the baseline, then 81 → 93 → 115 → 129 → 157 during the
+fault, then **157–163 for the whole recovery window**. They did not drop. With the 64 MiB
+limit, memory stayed at 16–17 MiB with PSI 0, so the leak had no latency effect in this
+run. It persists until checkout is restarted.
+
+Ground truth for this case: the cause is checkout's payment client being misconfigured
+or unable to resolve. Business recovery was complete after restore. A resource residue
+(leaked gRPC clients and goroutines in checkout) remains.
