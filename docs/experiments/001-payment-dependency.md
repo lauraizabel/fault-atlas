@@ -1,7 +1,10 @@
 # Experiment 001 — Checkout → payment dependency (`paymentUnreachable`)
 
-**Status:** healthy baseline confirmed after one documented deviation (§2.5). Controller
-prepared and dry-run tested (§3). Fault injection **not run** — pending explicit approval.
+**Status:** fault reproduced and flag restored (run `run-20261129T221018Z-bd18ce`, §4).
+The fault signature is clear, but the run is **confounded**: checkout latency degraded
+before the fault from an unexplained cause, and the fault leaks resources that remained
+after the flag was restored (§4.4). A clean repeat is needed before this run is used for
+evaluation.
 
 Environment: [`infra/`](../../infra/README.md), upstream `3.1.0` @
 `dedc0178918e260823323b8d95005a8cb924b007`, minimal mode, project `fault-atlas-demo`.
@@ -104,7 +107,7 @@ memory limit `64M` (upstream 16MiB / 20M). Only product-catalog recreated at
 Host load average fell from 10–12 to ~7. Expected fault-window sample: ≈ 20 checkout
 attempts per 10 min at the upstream 5-user load.
 
-## 3. Fault run (prepared, NOT RUN)
+## 3. Fault run procedure
 
 Controller: [`experiments/run-001.sh`](../../experiments/run-001.sh), using
 [`infra/flag.sh`](../../infra/flag.sh) and
@@ -125,13 +128,108 @@ Controller: [`experiments/run-001.sh`](../../experiments/run-001.sh), using
   checkout/payment/frontend). The run ID contains no fault information.
 - **Dry run (2026-11-29T22:08:10Z):** preflight passed, flag untouched, 5-min capture
   produced all 6 metric ranges, 12 checkout + 12 payment traces, 84 logs.
-- **Expected symptoms (to be confirmed):** `/api/checkout` failures at the frontend;
-  checkout `PaymentService/Charge` client spans with error + gRPC `Unavailable`/DNS
-  failure toward `badAddress`; checkout error logs `could not charge the card`.
+- **Expected symptoms (pre-run prediction; see §4.3 for what was actually observed —
+  `badAddress` was not visible and checkout logged no charge error):**
+  `/api/checkout` failures at the frontend; checkout `PaymentService/Charge` client
+  spans with error + gRPC `Unavailable`/DNS failure toward `badAddress`; checkout error
+  logs `could not charge the card`.
 - **Distinguishing from a payment outage:** payment server-side `Charge` spans and rate
   should drop to ~0 *while payment stays healthy* (container up, flagd calls, no
   errors/restarts). A real outage would instead show payment errors/restarts, or
-  connection refusals to the real payment address. The `badAddress` peer is the
-  operational clue; the flag label is not admissible evidence.
+  connection refusals to the real payment address. The flag label is not admissible
+  evidence.
 - **Recovery:** Charge calls to the real payment address resume; error rate returns to
   baseline.
+
+## 4. Results — run `run-20261129T221018Z-bd18ce` (observed)
+
+### 4.1 Timeline (from the private `ground_truth.jsonl`, UTC)
+
+| Event | Time |
+| --- | --- |
+| Baseline start | 22:10:19 |
+| Flag change requested / confirmed by flagd over OFREP | 22:20:19 / 22:20:25 |
+| Flag restored (normal path) and confirmed `off` | 22:30:34 |
+| Recovery end / capture / `verify` passed | 22:40:34 / 22:40:38 |
+
+Controller exit code 0. The flag file matches the pinned revision after the run.
+
+### 4.2 Metrics by phase
+
+These are means of `rate(...[2m])` sampled every 30 s from the captured Prometheus ranges.
+The fault and recovery windows exclude their first 2 minutes so that each rate window
+covers only one phase.
+
+| Series (span metrics) | Baseline | Fault | Recovery |
+| --- | --- | --- | --- |
+| checkout → `PaymentService/Charge`, status UNSET (success) /s | 0.043 | **0** | 0.043 |
+| checkout → `PaymentService/Charge`, status ERROR /s | 0 | **0.031** | 0.001 |
+| payment server `Charge` /s | 0.043 | **0** | 0.043 |
+| checkout server `PlaceOrder` ERROR /s | 0 | **0.029** | 0.001 |
+| frontend server `POST /api/checkout` ERROR /s | 0 | **0.042** | 0 |
+| frontend-proxy server ERROR /s | 0.006 | 0.029 | 0.033 |
+| checkout server p50 (ms) | 4479 | 13571 | 15000 (top bucket) |
+| frontend / product-catalog server p50 (ms) | 2.5 / 1.5 | 2.3 / 1.4 | 2.2 / 1.4 |
+
+### 4.3 Fault evidence: checkout→payment communication failure, not a payment outage
+
+- **Client-side failure in checkout traces.** In the fault window, `oteldemo.PaymentService/Charge`
+  client spans carry `rpc.response.status_code=UNAVAILABLE`, `otel.status_code=ERROR` and
+  `otel.status_description=name resolver error: produced zero addresses`. Examples:
+  span `e676ec74001b6c10` at 22:22:17Z (1638 ms) and `9fadadf1c2c90f39` at 22:23:32Z
+  (4317 ms). They have no `server.address`; healthy `Charge` spans carry the payment
+  container IP.
+- **Errors propagate upward.** There were 17 frontend logs with severity 17 reading `Checkout failed to place order`
+  in the fault window. Their `exception.message` is
+  `13 INTERNAL: failed to charge card: could not charge the card: rpc error: code = Unavailable desc = name resolver error: produced zero addresses`.
+  Checkout itself logged **no** error for the failed charge. Its only warning in the window
+  was an email timeout.
+- **Payment was idle, not failing.** Payment's last logs before the fault were at 22:20:19
+  (`Charge request received.` / `Transaction complete.`). It logged nothing for the rest
+  of the fault window and had zero server `Charge` spans, no errors and no restarts.
+  Logs resumed in recovery (46 / 12 / 42 payment logs per phase; all 12 in the fault
+  phase are from before 22:20:25).
+- **Correction to the plan.** The literal `badAddress` string does **not** appear in any
+  captured trace, log or metric. The admissible evidence is "DNS/name resolution failure
+  on checkout's payment client, while payment is healthy and receives no traffic". The exact
+  misconfigured address cannot be observed, so the evaluator should accept "checkout
+  cannot resolve or reach its payment dependency" and must not require the name.
+- **Label leakage confirmed.** In the 40 captured checkout traces, 15 `PlaceOrder` spans
+  carry the `feature_flag.evaluation` event `paymentUnreachable=on` (25 carry `off`).
+  The blind transformation must remove these events.
+
+### 4.4 Confounders and limitations (observed)
+
+1. **Checkout degraded before the fault, cause unexplained.** The p50 of checkout's own
+   client spans rose from about 1 ms to seconds starting around 22:13–22:15, before the fault.
+   This includes `CartService/GetCart`, `CurrencyService/Convert` and `PlaceOrder`, which went
+   from 30 ms to 3.5–7.5 s. The servers it calls stayed fast: email server p50 was about 3 ms
+   while checkout logged `context deadline exceeded` calling email. So the slowness is inside
+   the checkout process.
+   - Ruled out: CPU throttling (`nr_throttled 0`, no cgroup CPU pressure) and the
+     product-catalog-style memory overrun. Checkout memory stayed flat at about 13.8 MB
+     against `GOMEMLIMIT=16MiB` from 22:00, when latency was still fine.
+   - Still open: checkout running close to its tight memory limit (GC goal about 4.2 MB),
+     host load (load average about 10 with a browser and Docker Desktop on the same machine),
+     and other causes.
+2. **The fault leaks resources that remain after restore.** `main.go:577` creates a new
+   gRPC client for every charge while the flag is on and never closes it. Checkout goroutines
+   were flat at 75 until 22:20, then reached 103 (22:25), 134 (22:30) and 143–147 after the
+   restore (22:35–22:40). Recovery is complete at the business level, since `Charge` success
+   and checkout errors are back to baseline. It is **not** complete at the resource level:
+   goroutines stayed high, latency got worse and proxy errors stayed above baseline.
+   A recovery check therefore has to look beyond error rates, and a clean repeat needs a
+   checkout restart.
+3. Jaeger capture is a sample (limit 200 per service; 40 checkout and 26 payment traces
+   returned). Metric resolution is 60 s.
+4. A single run at the upstream 5-user load: about 20 failed orders in the fault window.
+
+### 4.5 Implications for Phase 1 tools
+
+- The tools need to expose span **status description** and **span events**, after removing
+  `feature_flag.*`, plus log `exception.message`. Status codes alone do not separate a DNS
+  failure from a server error.
+- "Dependency receives zero calls" is key evidence, so the metrics tools must make absence
+  of traffic visible: return explicit zero or no-data, never drop the series.
+- Resource signals such as `go_goroutine_count` and latency per span name are needed to
+  detect leaks and incomplete recovery.

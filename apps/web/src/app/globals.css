@@ -1,0 +1,190 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "@xyflow/react/dist/base.css";
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * Fault Atlas design tokens.
+ * Dark-only product. Neutral graphite with a faint cool cast; colour is reserved
+ * for meaning: amber = focus / primary highlight, cyan = secondary / informational,
+ * ok / warn / crit = service and run health.
+ */
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+  --font-heading: var(--font-geist-sans);
+
+  --color-surface-0: var(--surface-0);
+  --color-surface-1: var(--surface-1);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-border-strong: var(--border-strong);
+  --color-subtle: var(--subtle);
+
+  --color-amber: var(--amber);
+  --color-cyan: var(--cyan);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-crit: var(--crit);
+
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+
+  --shadow-panel: 0 0 0 1px oklch(1 0 0 / 0.06), 0 1px 0 0 oklch(1 0 0 / 0.04) inset,
+    0 8px 24px -12px oklch(0 0 0 / 0.6);
+  --shadow-float: 0 0 0 1px oklch(1 0 0 / 0.08), 0 16px 40px -16px oklch(0 0 0 / 0.75);
+
+  --animate-pulse-soft: pulse-soft 2.4s ease-in-out infinite;
+  --animate-rise: rise 0.35s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+
+  @keyframes pulse-soft {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
+  }
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}
+
+:root {
+  --surface-0: oklch(0.135 0.004 265); /* app background */
+  --surface-1: oklch(0.165 0.004 265); /* panels */
+  --surface-2: oklch(0.195 0.005 265); /* raised rows, inputs */
+  --surface-3: oklch(0.235 0.006 265); /* hover, selected */
+
+  --background: var(--surface-0);
+  --foreground: oklch(0.955 0.003 265);
+  --muted-foreground: oklch(0.69 0.008 265);
+  --subtle: oklch(0.53 0.01 265);
+
+  --border: oklch(1 0 0 / 0.07);
+  --border-strong: oklch(1 0 0 / 0.12);
+  --input: oklch(1 0 0 / 0.09);
+  --ring: oklch(0.76 0.14 62 / 0.6);
+
+  --amber: oklch(0.78 0.135 62);
+  --cyan: oklch(0.78 0.085 222);
+  --ok: oklch(0.75 0.13 158);
+  --warn: oklch(0.83 0.13 92);
+  --crit: oklch(0.68 0.17 24);
+
+  --card: var(--surface-1);
+  --card-foreground: var(--foreground);
+  --popover: oklch(0.185 0.005 265);
+  --popover-foreground: var(--foreground);
+  --primary: oklch(0.95 0.003 265);
+  --primary-foreground: oklch(0.17 0.004 265);
+  --secondary: var(--surface-2);
+  --secondary-foreground: var(--foreground);
+  --muted: var(--surface-2);
+  --accent: var(--surface-3);
+  --accent-foreground: var(--foreground);
+  --destructive: var(--crit);
+
+  --chart-1: var(--amber);
+  --chart-2: var(--cyan);
+  --chart-3: oklch(0.72 0.09 300);
+  --chart-4: oklch(0.74 0.1 160);
+  --chart-5: oklch(0.62 0.01 265);
+
+  --radius: 0.5rem;
+  color-scheme: dark;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply font-sans;
+    font-feature-settings: "ss01", "cv11";
+  }
+  body {
+    @apply bg-background text-foreground;
+    text-rendering: optimizeLegibility;
+  }
+  ::selection {
+    background: oklch(0.78 0.135 62 / 0.28);
+  }
+  /* Quiet scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: oklch(1 0 0 / 0.12) transparent;
+  }
+}
+
+@utility tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@utility panel {
+  background: var(--surface-1);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-panel);
+}
+
+/* Faint dot grid used behind the topology canvas */
+@utility canvas-grid {
+  background-color: var(--surface-0);
+  background-image: radial-gradient(oklch(1 0 0 / 0.055) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+/* React Flow chrome, tuned to the palette */
+.react-flow__attribution { display: none; }
+.react-flow__edge-path { stroke-linecap: round; }
+.react-flow__handle { opacity: 0; width: 1px; height: 1px; min-width: 0; min-height: 0; border: 0; }
+.react-flow__controls {
+  box-shadow: var(--shadow-float);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.react-flow__controls-button {
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted-foreground);
+  width: 26px;
+  height: 26px;
+}
+.react-flow__controls-button:hover { background: var(--surface-3); color: var(--foreground); }
+.react-flow__controls-button svg { fill: currentColor; max-width: 11px; max-height: 11px; }
+
+@keyframes dash-flow {
+  to { stroke-dashoffset: -16; }
+}
+.edge-flow { stroke-dasharray: 4 4; animation: dash-flow 0.9s linear infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .edge-flow { animation: none; }
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}
