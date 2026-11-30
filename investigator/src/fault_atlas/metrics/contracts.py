@@ -12,10 +12,9 @@ This module is the boundary between the LLM and the telemetry. Three ideas shape
    becomes a precise error message it can correct, not a bad query.
 """
 
-from __future__ import annotations
-
 from datetime import datetime, timedelta
 from enum import StrEnum
+from typing import Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
@@ -101,10 +100,12 @@ class MetricsQuery(BaseModel):
         ),
     )
     start: AwareDatetime = Field(description="Window start, ISO 8601 with timezone.")
-    end: AwareDatetime = Field(description="Window end, ISO 8601 with timezone. Max 2 h after start.")
+    end: AwareDatetime = Field(
+        description="Window end, ISO 8601 with timezone. At most 2 h after start."
+    )
 
     @model_validator(mode="after")
-    def _check(self) -> MetricsQuery:
+    def _check(self) -> Self:
         if self.end <= self.start:
             raise ValueError("end must be after start")
         if self.end - self.start > MAX_WINDOW:
@@ -132,5 +133,7 @@ class MetricsResult(BaseModel):
     step_seconds: int = STEP_SECONDS
     rate_window: str = RATE_WINDOW
     series: list[Series]
-    truncated: bool = Field(description=f"True if more than {MAX_SERIES} series matched; the highest are kept.")
+    truncated: bool = Field(
+        description=f"True if more than {MAX_SERIES} series matched; the highest peaks are kept."
+    )
     notes: list[str] = Field(default_factory=list)

@@ -7,7 +7,7 @@ license = "Apache-2.0"
 dependencies = ["pydantic>=2.12", "httpx>=0.28"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "ruff>=0.15", "pyright>=1.1.400"]
 
 [build-system]
 requires = ["hatchling"]
@@ -19,3 +19,22 @@ packages = ["src/fault_atlas"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["live: needs the local lab (Prometheus on 127.0.0.1:9090); skipped if unreachable"]
+
+# ruff = eslint + prettier. Rules: pycodestyle (E), pyflakes (F), import order (I),
+# bugbear (B), pyupgrade (UP), naming (N), simplify (SIM).
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "N", "SIM"]
+# SIM103 would fold guard clauses into one `return not (...)`; guard clauses read better.
+ignore = ["SIM103"]
+
+# pyright = `tsc --noEmit`: static type checking only, nothing runs.
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"

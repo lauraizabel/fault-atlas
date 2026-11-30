@@ -1,9 +1,9 @@
-"""Parity with the real Prometheus: our Python aggregation must equal PromQL.
+"""Parity with the real Prometheus: our Python math must give the same numbers as PromQL.
 
-Runs only with the local lab up. For each case it runs the tool (base frame + Python
-math) and the equivalent hand-written PromQL, on the same grid, and compares every
-point. It also records a snapshot of the same window and checks it gives an identical
-result, which proves the snapshot round trip is lossless.
+Runs only while the local lab is up; skipped otherwise. Each case runs the tool
+(frame + Python math) and an equivalent hand-written PromQL query on the same grid, then
+compares every point. A last test records a snapshot of the same window and checks it
+answers exactly like the live backend.
 """
 
 from datetime import UTC, datetime, timedelta
@@ -11,84 +11,109 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from fault_atlas.backends.base import grid
+from fault_atlas.backends.base import align_to_grid
 from fault_atlas.backends.live import LiveBackend
 from fault_atlas.backends.snapshot import SnapshotBackend, record
-from fault_atlas.metrics.contracts import MetricsQuery
+from fault_atlas.metrics.contracts import MetricsQuery, MetricsResult
 from fault_atlas.metrics.tool import query_metrics
+from fault_atlas.metrics.vocabulary import to_public_labels
 
-PROM = "http://127.0.0.1:9090"
+PROMETHEUS = "http://127.0.0.1:9090"
 
 try:
-    httpx.get(f"{PROM}/-/ready", timeout=2).raise_for_status()
+    httpx.get(f"{PROMETHEUS}/-/ready", timeout=2).raise_for_status()
 except httpx.HTTPError:
     pytest.skip("local Prometheus not reachable", allow_module_level=True)
 
 pytestmark = pytest.mark.live
 
+# A finished 20-minute window (the last 2 minutes may still be filling in).
 END = datetime.now(UTC).replace(second=0, microsecond=0) - timedelta(minutes=2)
 START = END - timedelta(minutes=20)
 
-CALLS = 'traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER"%s}'
-BUCKETS = 'traces_span_metrics_duration_milliseconds_bucket{span_kind="SPAN_KIND_SERVER"%s}'
+SERVER_CALLS = 'traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER"%s}'
+SERVER_BUCKETS = 'traces_span_metrics_duration_milliseconds_bucket{span_kind="SPAN_KIND_SERVER"%s}'
+CHECKOUT = ',service_name="checkout"'
+FRONTEND = ',service_name="frontend"'
+ERRORS = ',status_code="STATUS_CODE_ERROR"'
 
+# (tool request, equivalent PromQL)
 CASES = [
-    (dict(signal="request_rate"), f"sum by (service_name) (rate({CALLS % ''}[2m]))", ["service_name"]),
-    (dict(signal="error_rate", group_by=[]), f"sum(rate({CALLS % ',status_code=\"STATUS_CODE_ERROR\"'}[2m]))", []),
     (
-        dict(signal="request_rate", service="checkout", group_by=["operation", "status"]),
-        f"sum by (span_name, status_code) (rate({CALLS % ',service_name=\"checkout\"'}[2m]))",
-        ["span_name", "status_code"],
+        {"signal": "request_rate"},
+        f"sum by (service_name) (rate({SERVER_CALLS % ''}[2m]))",
     ),
     (
-        dict(signal="latency_p95"),
-        f"histogram_quantile(0.95, sum by (le, service_name) (rate({BUCKETS % ''}[2m])))",
-        ["service_name"],
+        {"signal": "error_rate", "group_by": []},
+        f"sum(rate({SERVER_CALLS % ERRORS}[2m]))",
     ),
     (
-        dict(signal="latency_p50", service="frontend", group_by=["operation"]),
-        f"histogram_quantile(0.5, sum by (le, span_name) (rate({BUCKETS % ',service_name=\"frontend\"'}[2m])))",
-        ["span_name"],
+        {"signal": "request_rate", "service": "checkout", "group_by": ["operation", "status"]},
+        f"sum by (span_name, status_code) (rate({SERVER_CALLS % CHECKOUT}[2m]))",
+    ),
+    (
+        {"signal": "latency_p95"},
+        f"histogram_quantile(0.95, sum by (le, service_name) (rate({SERVER_BUCKETS % ''}[2m])))",
+    ),
+    (
+        {"signal": "latency_p50", "service": "frontend", "group_by": ["operation"]},
+        f"histogram_quantile(0.5, sum by (le, span_name) (rate({SERVER_BUCKETS % FRONTEND}[2m])))",
     ),
 ]
-STATUS = {"STATUS_CODE_OK": "ok", "STATUS_CODE_ERROR": "error", "STATUS_CODE_UNSET": "unset"}
+
+SeriesByLabels = dict[frozenset[tuple[str, str]], list[float | None]]
 
 
-def promql(query, label_names):
-    first, n = grid(START, END)
-    r = httpx.get(
-        f"{PROM}/api/v1/query_range",
-        params={"query": query, "start": first, "end": first + (n - 1) * 30, "step": 30},
-    ).json()
-    out = {}
-    for item in r["data"]["result"]:
-        key = tuple(STATUS.get(item["metric"].get(k, ""), item["metric"].get(k, "")) for k in label_names)
-        pts = {int(t): float(v) for t, v in item["values"] if v != "NaN"}
-        out[key] = [pts.get(first + i * 30) for i in range(n)]
-    return {k: v for k, v in out.items() if any(x is not None for x in v)}
+def run_promql(promql: str) -> SeriesByLabels:
+    grid = align_to_grid(START, END)
+    params = {
+        "query": promql,
+        "start": grid.first_timestamp,
+        "end": grid.last_timestamp,
+        "step": grid.step_seconds,
+    }
+    body = httpx.get(f"{PROMETHEUS}/api/v1/query_range", params=params).json()
+
+    result: SeriesByLabels = {}
+    for item in body["data"]["result"]:
+        by_timestamp = {int(t): float(v) for t, v in item["values"] if v != "NaN"}
+        values = [by_timestamp.get(t) for t in grid.timestamps()]
+        if any(v is not None for v in values):
+            result[frozenset(to_public_labels(item["metric"]).items())] = values
+    return result
 
 
-def tool(backend, kw):
-    r = query_metrics(MetricsQuery(start=START, end=END, **kw), backend)
-    assert not r.truncated, "parity case must not truncate"
-    return r, {tuple(s.labels.values()): [p.v for p in s.points] for s in r.series}
+def run_tool(backend, request: dict) -> MetricsResult:
+    query = MetricsQuery.model_validate({"start": START, "end": END, **request})
+    result = query_metrics(query, backend)
+    assert not result.truncated, "a parity case must not be truncated"
+    return result
 
 
-@pytest.mark.parametrize("kw, query, labels", CASES)
-def test_tool_matches_promql(kw, query, labels):
-    _, got = tool(LiveBackend(PROM), kw)
-    expected = promql(query, labels)
-    assert got.keys() == expected.keys()
-    for key in expected:
-        for g, e in zip(got[key], expected[key], strict=True):
-            assert (g is None) == (e is None), key
-            if e is not None:
-                assert g == pytest.approx(e, rel=1e-3, abs=1e-9), key
+def as_series_by_labels(result: MetricsResult) -> SeriesByLabels:
+    return {
+        frozenset(series.labels.items()): [point.v for point in series.points]
+        for series in result.series
+    }
 
 
-def test_snapshot_round_trip(tmp_path):
-    live = LiveBackend(PROM)
+@pytest.mark.parametrize(("request_", "promql"), CASES)
+def test_tool_matches_promql(request_, promql):
+    ours = as_series_by_labels(run_tool(LiveBackend(PROMETHEUS), request_))
+    prometheus = run_promql(promql)
+
+    assert ours.keys() == prometheus.keys()
+    for labels, expected_values in prometheus.items():
+        for our_value, expected in zip(ours[labels], expected_values, strict=True):
+            if expected is None:
+                assert our_value is None, labels
+            else:  # we round to 4 significant digits, hence the tolerance
+                assert our_value == pytest.approx(expected, rel=1e-3, abs=1e-9), labels
+
+
+def test_snapshot_answers_like_live(tmp_path):
+    live = LiveBackend(PROMETHEUS)
     record(live, START, END, tmp_path)
-    snap = SnapshotBackend(tmp_path)
-    for kw, _, _ in CASES:
-        assert tool(snap, kw)[0] == tool(live, kw)[0]
+    snapshot = SnapshotBackend(tmp_path)
+    for request_, _ in CASES:
+        assert run_tool(snapshot, request_) == run_tool(live, request_)

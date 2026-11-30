@@ -1,73 +1,93 @@
+"""query_metrics end to end, over a snapshot recorded from FakePrometheus."""
+
 from datetime import timedelta
 
 import pytest
+from builders import NO_SAMPLE, WINDOW_END, WINDOW_START
 
-from conftest import T0
 from fault_atlas.backends.base import BackendError
 from fault_atlas.backends.snapshot import SnapshotBackend, record
-from fault_atlas.metrics.contracts import MetricsQuery
+from fault_atlas.metrics.contracts import MetricsQuery, Signal
 from fault_atlas.metrics.tool import query_metrics
-
-WINDOW = (T0, T0 + timedelta(seconds=90))  # 4 grid points
 
 
 @pytest.fixture
-def snap(tmp_path, fake_live):
-    record(fake_live, *WINDOW, tmp_path)
+def snapshot(tmp_path, fake_prometheus) -> SnapshotBackend:
+    record(fake_prometheus, WINDOW_START, WINDOW_END, tmp_path)
     return SnapshotBackend(tmp_path)
 
 
-def run(backend, **kw):
-    return query_metrics(MetricsQuery(start=WINDOW[0], end=WINDOW[1], **kw), backend)
+def run(backend, start=WINDOW_START, end=WINDOW_END, **request):
+    query = MetricsQuery.model_validate({"start": start, "end": end, **request})
+    return query_metrics(query, backend)
 
 
-def values(result):
-    return {tuple(s.labels.values()): [p.v for p in s.points] for s in result.series}
+def values_by_label(result) -> dict[str, list[float | None]]:
+    """{"checkout": [1.0, ...]} for results grouped by a single label."""
+    return {
+        next(iter(series.labels.values())): [point.v for point in series.points]
+        for series in result.series
+    }
 
 
-def test_snapshot_equals_live(fake_live, snap):
-    for signal in ["request_rate", "error_rate", "error_ratio", "latency_p50", "latency_p95"]:
-        assert run(snap, signal=signal) == run(fake_live, signal=signal)
+@pytest.mark.parametrize("signal", list(Signal))
+def test_snapshot_gives_the_same_result_as_its_source(fake_prometheus, snapshot, signal):
+    assert run(snapshot, signal=signal) == run(fake_prometheus, signal=signal)
 
 
-def test_request_rate_by_service_ranked_by_peak(snap):
-    r = run(snap, signal="request_rate")
-    assert values(r) == {("payment",): [2.0] * 4, ("checkout",): [1.0, 1.0, 1.0, 1.0]}
-    assert [s.labels["service"] for s in r.series] == ["payment", "checkout"]
+def test_request_rate_by_service_highest_first(snapshot):
+    result = run(snapshot, signal="request_rate")
+    assert values_by_label(result) == {
+        "payment": [2.0, 2.0, 2.0, 2.0],
+        "checkout": [1.0, 1.0, 1.0, 1.0],  # ok + error
+    }
+    assert [series.labels["service"] for series in result.series] == ["payment", "checkout"]
 
 
-def test_client_spans_are_separate(snap):
-    r = run(snap, signal="error_rate", span_kind="client")
-    assert values(r) == {("checkout",): [9.0] * 4}
+def test_client_spans_are_kept_apart(snapshot):
+    result = run(snapshot, signal="error_rate", span_kind="client")
+    assert values_by_label(result) == {"checkout": [9.0, 9.0, 9.0, 9.0]}
 
 
-def test_error_ratio_and_status_labels(snap):
-    assert values(run(snap, signal="error_ratio", service="checkout")) == {("checkout",): [0.0, 0.0, 0.5, 0.0]}
-    r = run(snap, signal="request_rate", service="checkout", group_by=["status"])
-    assert values(r) == {("unset",): [1.0, 1.0, 0.5, 1.0], ("error",): [0.0, None, 0.5, 0.0]}
+def test_error_ratio(snapshot):
+    result = run(snapshot, signal="error_ratio", service="checkout")
+    assert values_by_label(result) == {"checkout": [0.0, 0.0, 0.5, 0.0]}
 
 
-def test_latency(snap):
-    assert values(run(snap, signal="latency_p50")) == {("checkout",): [10.0] * 4}
-    r = run(snap, signal="latency_p95")
-    assert values(r) == {("checkout",): [100.0] * 4}
+def test_request_rate_by_status_uses_public_names(snapshot):
+    result = run(snapshot, signal="request_rate", service="checkout", group_by=["status"])
+    assert values_by_label(result) == {
+        "unset": [1.0, 1.0, 0.5, 1.0],
+        "error": [0.0, NO_SAMPLE, 0.5, 0.0],
+    }
 
 
-def test_no_match_gives_a_hint(snap):
-    r = run(snap, signal="request_rate", service="nope")
-    assert r.series == [] and "No series matched" in r.notes[0]
+def test_latency_percentiles(snapshot):
+    assert values_by_label(run(snapshot, signal="latency_p50")) == {"checkout": [10.0] * 4}
+    assert values_by_label(run(snapshot, signal="latency_p95")) == {"checkout": [100.0] * 4}
 
 
-def test_window_outside_snapshot(snap):
+def test_unknown_service_returns_a_hint(snapshot):
+    result = run(snapshot, signal="request_rate", service="nope")
+    assert result.series == []
+    assert "No series matched" in result.notes[0]
+
+
+def test_window_outside_the_snapshot_is_an_error(snapshot):
     with pytest.raises(BackendError, match="outside"):
-        query_metrics(
-            MetricsQuery(signal="request_rate", start=T0 - timedelta(minutes=5), end=T0), snap
+        run(
+            snapshot,
+            signal="request_rate",
+            start=WINDOW_START - timedelta(minutes=5),
+            end=WINDOW_START,
         )
 
 
-def test_sub_window_slices(snap):
-    r = query_metrics(
-        MetricsQuery(signal="error_ratio", service="checkout", start=T0 + timedelta(seconds=60), end=WINDOW[1]),
-        snap,
+def test_sub_window_is_sliced(snapshot):
+    result = run(
+        snapshot,
+        signal="error_ratio",
+        service="checkout",
+        start=WINDOW_START + timedelta(seconds=60),
     )
-    assert values(r) == {("checkout",): [0.5, 0.0]}
+    assert values_by_label(result) == {"checkout": [0.5, 0.0]}

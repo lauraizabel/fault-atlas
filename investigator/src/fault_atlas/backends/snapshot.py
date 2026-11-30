@@ -1,88 +1,102 @@
-"""SnapshotBackend: serves base frames recorded from the lab, no Docker needed.
+"""SnapshotBackend: serves frames recorded from the lab, so no Docker is needed.
 
-Layout of a snapshot directory:
+A snapshot is a directory:
 
-    snapshot.json                 {"format": 1, "start": <unix>, "step": 30, "n": <points>}
-    metrics/calls.json            RawFrame
-    metrics/duration_buckets.json RawFrame
+    snapshot.json                  SnapshotManifest (format version + time grid)
+    metrics/calls.json             Frame
+    metrics/duration_buckets.json  Frame
 
-A snapshot holds no run ID, flag name or ground truth: its directory name is the only
-identifier, and the caller chooses it. Recording reuses LiveBackend, so a snapshot is
-by construction exactly what the live tool would have seen.
+It holds no run ID, flag name or ground truth: the directory name is the only
+identifier, and whoever records it chooses that name. Recording goes through
+LiveBackend, so a snapshot is exactly what the live tool would have seen.
 
-Record one (lab running):
+Record one while the lab is running:
     python -m fault_atlas.backends.snapshot record --start ISO --end ISO --out DIR
 """
 
-from __future__ import annotations
-
 import argparse
-import json
 from datetime import datetime
 from pathlib import Path
-from typing import get_args
+from typing import Literal, get_args
 
-from fault_atlas.backends.base import BackendError, FrameKind, RawFrame, RawSeries, grid
+from pydantic import BaseModel
 
-FORMAT = 1
+from fault_atlas.backends.base import (
+    AlignedSeries,
+    BackendError,
+    Frame,
+    FrameKind,
+    MetricsBackend,
+    TimeGrid,
+    align_to_grid,
+)
+
+FORMAT_VERSION = 2
+
+
+class SnapshotManifest(BaseModel):
+    format: Literal[2]
+    grid: TimeGrid
 
 
 class SnapshotBackend:
-    def __init__(self, root: Path) -> None:
-        self._root = Path(root)
-        meta = json.loads((self._root / "snapshot.json").read_text())
-        if meta.get("format") != FORMAT:
-            raise ValueError(f"unsupported snapshot format: {meta.get('format')}")
-        self._start, self._step, self._n = meta["start"], meta["step"], meta["n"]
-        self._frames: dict[str, RawFrame] = {}
+    def __init__(self, directory: Path) -> None:
+        self._directory = Path(directory)
+        manifest_path = self._directory / "snapshot.json"
+        self._grid = SnapshotManifest.model_validate_json(manifest_path.read_text()).grid
+        self._frames: dict[FrameKind, Frame] = {}  # loaded lazily, then cached
 
-    def _frame(self, kind: FrameKind) -> RawFrame:
+    def fetch(self, kind: FrameKind, start: datetime, end: datetime) -> Frame:
+        requested = align_to_grid(start, end, self._grid.step_seconds)
+        first_index = self._grid.index_of(requested.first_timestamp)
+        last_index = self._grid.index_of(requested.last_timestamp)
+        if first_index is None or last_index is None:
+            raise BackendError("requested window is outside the recorded incident window")
+
+        recorded = self._load(kind)
+        sliced = [
+            AlignedSeries(labels=series.labels, values=series.values[first_index : last_index + 1])
+            for series in recorded.series
+        ]
+        # A series with no sample in this window would not appear in a live query either.
+        return Frame(kind=kind, grid=requested, series=[s for s in sliced if s.has_data()])
+
+    def _load(self, kind: FrameKind) -> Frame:
         if kind not in self._frames:
-            path = self._root / "metrics" / f"{kind}.json"
-            self._frames[kind] = RawFrame.model_validate_json(path.read_text())
+            path = self._directory / "metrics" / f"{kind}.json"
+            self._frames[kind] = Frame.model_validate_json(path.read_text())
         return self._frames[kind]
 
-    def fetch(self, kind: FrameKind, start: datetime, end: datetime) -> RawFrame:
-        first, n = grid(start, end, self._step)
-        offset = (first - self._start) // self._step
-        if offset < 0 or offset + n > self._n:
-            raise BackendError("requested window is outside the recorded incident window")
-        frame = self._frame(kind)
-        series = [
-            RawSeries(labels=s.labels, values=s.values[offset : offset + n])
-            for s in frame.series
-        ]
-        # A series with no sample in the slice would not exist in a live query either.
-        series = [s for s in series if any(v is not None for v in s.values)]
-        return RawFrame(kind=kind, start=first, step=self._step, n=n, series=series)
 
+def record(source: MetricsBackend, start: datetime, end: datetime, directory: Path) -> None:
+    """Fetch every frame kind from `source` and write them as a snapshot."""
+    directory = Path(directory)
+    (directory / "metrics").mkdir(parents=True, exist_ok=True)
 
-def record(live, start: datetime, end: datetime, out: Path) -> None:
-    out = Path(out)
-    (out / "metrics").mkdir(parents=True, exist_ok=True)
-    frames = {kind: live.fetch(kind, start, end) for kind in get_args(FrameKind)}
-    for kind, frame in frames.items():
-        (out / "metrics" / f"{kind}.json").write_text(frame.model_dump_json())
-    any_frame = next(iter(frames.values()))
-    meta = {"format": FORMAT, "start": any_frame.start, "step": any_frame.step, "n": any_frame.n}
-    (out / "snapshot.json").write_text(json.dumps(meta))
+    frames = [source.fetch(kind, start, end) for kind in get_args(FrameKind)]
+    for frame in frames:
+        (directory / "metrics" / f"{frame.kind}.json").write_text(frame.model_dump_json())
+
+    manifest = SnapshotManifest(format=FORMAT_VERSION, grid=frames[0].grid)
+    (directory / "snapshot.json").write_text(manifest.model_dump_json())
 
 
 def _main() -> None:
     from fault_atlas.backends.live import LiveBackend
 
-    p = argparse.ArgumentParser(prog="python -m fault_atlas.backends.snapshot")
-    sub = p.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("record", help="record base frames from the local Prometheus")
-    r.add_argument("--start", required=True, type=datetime.fromisoformat)
-    r.add_argument("--end", required=True, type=datetime.fromisoformat)
-    r.add_argument("--out", required=True, type=Path)
-    r.add_argument("--prometheus", default="http://127.0.0.1:9090")
-    a = p.parse_args()
-    if a.start.tzinfo is None or a.end.tzinfo is None:
-        p.error("--start/--end need a timezone, e.g. 2026-11-30T01:55:00+00:00")
-    record(LiveBackend(a.prometheus), a.start, a.end, a.out)
-    print(f"snapshot written to {a.out}")
+    parser = argparse.ArgumentParser(prog="python -m fault_atlas.backends.snapshot")
+    commands = parser.add_subparsers(dest="command", required=True)
+    record_command = commands.add_parser("record", help="record frames from the local Prometheus")
+    record_command.add_argument("--start", required=True, type=datetime.fromisoformat)
+    record_command.add_argument("--end", required=True, type=datetime.fromisoformat)
+    record_command.add_argument("--out", required=True, type=Path)
+    record_command.add_argument("--prometheus", default="http://127.0.0.1:9090")
+    args = parser.parse_args()
+
+    if args.start.tzinfo is None or args.end.tzinfo is None:
+        parser.error("--start/--end need a timezone, e.g. 2026-11-30T01:55:00+00:00")
+    record(LiveBackend(args.prometheus), args.start, args.end, args.out)
+    print(f"snapshot written to {args.out}")
 
 
 if __name__ == "__main__":

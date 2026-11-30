@@ -1,43 +1,24 @@
-from datetime import UTC, datetime
+"""pytest fixtures. A test receives a fixture by naming it as a parameter
+(dependency injection by name): `def test_x(fake_prometheus): ...`."""
 
 import pytest
-
-from fault_atlas.backends.base import FrameKind, RawFrame, RawSeries, grid
-
-T0 = datetime(2026, 11, 30, 2, 0, tzinfo=UTC)
-
-
-def s(**labels):
-    return labels
-
-
-class FakeLive:
-    """Stands in for Prometheus: returns hand-made frames on the requested grid."""
-
-    def __init__(self, frames: dict[FrameKind, list[tuple[dict, list]]]):
-        self.frames = frames
-
-    def fetch(self, kind, start, end):
-        first, n = grid(start, end)
-        series = [RawSeries(labels=lab, values=(vals + [None] * n)[:n]) for lab, vals in self.frames[kind]]
-        return RawFrame(kind=kind, start=first, n=n, series=series)
-
-
-SERVER = "SPAN_KIND_SERVER"
+from builders import NO_SAMPLE, FakePrometheus, latency_buckets, span_calls
 
 
 @pytest.fixture
-def fake_live():
+def fake_prometheus() -> FakePrometheus:
+    """A tiny incident. At the third instant half of checkout's orders fail.
+
+    checkout server, PlaceOrder:  ok 1.0, 1.0, 0.5, 1.0   errors 0.0, -, 0.5, 0.0
+    payment server, Charge:       ok 2.0 at every instant
+    checkout client, Charge:      errors 9.0 at every instant (client side, kept apart)
+    checkout latency:             50% of calls <= 10 ms, 90% <= 100 ms
+    """
     calls = [
-        (s(service_name="checkout", span_name="PlaceOrder", span_kind=SERVER, status_code="STATUS_CODE_UNSET"), [1.0, 1.0, 0.5, 1.0]),
-        (s(service_name="checkout", span_name="PlaceOrder", span_kind=SERVER, status_code="STATUS_CODE_ERROR"), [0.0, None, 0.5, 0.0]),
-        (s(service_name="payment", span_name="Charge", span_kind=SERVER, status_code="STATUS_CODE_UNSET"), [2.0, 2.0, 2.0, 2.0]),
-        (s(service_name="checkout", span_name="Charge", span_kind="SPAN_KIND_CLIENT", status_code="STATUS_CODE_ERROR"), [9.0, 9.0, 9.0, 9.0]),
+        span_calls("checkout", "PlaceOrder", [1.0, 1.0, 0.5, 1.0]),
+        span_calls("checkout", "PlaceOrder", [0.0, NO_SAMPLE, 0.5, 0.0], status="error"),
+        span_calls("payment", "Charge", [2.0, 2.0, 2.0, 2.0]),
+        span_calls("checkout", "Charge", [9.0, 9.0, 9.0, 9.0], kind="client", status="error"),
     ]
-    les = ["10", "100", "+Inf"]
-    cum = [0.5, 0.9, 1.0]  # 50% <= 10 ms, 90% <= 100 ms
-    buckets = [
-        (s(service_name="checkout", span_name="PlaceOrder", span_kind=SERVER, le=le), [c] * 4)
-        for le, c in zip(les, cum)
-    ]
-    return FakeLive({"calls": calls, "duration_buckets": buckets})
+    buckets = latency_buckets("checkout", "PlaceOrder", {"10": 0.5, "100": 0.9, "+Inf": 1.0})
+    return FakePrometheus({"calls": calls, "duration_buckets": buckets})
