@@ -26,6 +26,8 @@ RATE_WINDOW = "2m"
 
 MAX_WINDOW = timedelta(hours=2)
 MAX_SERIES = 20
+MAX_DISPLAY_POINTS = 30
+"""Values per series in a result. Longer windows are averaged into wider steps."""
 
 
 class Signal(StrEnum):
@@ -117,21 +119,46 @@ class MetricsQuery(BaseModel):
         return self
 
 
-class Point(BaseModel):
-    t: datetime
-    v: float | None = Field(description="null = no data at this time")
+# ------------------------------------------------------------------------------ output
+# The result is sent back to the model, so its shape is context engineering: every
+# character costs tokens and attention. Timestamps are written once (Timeline), each
+# series carries plain values on that timeline, and a summary gives the exact extremes.
+
+
+class Timeline(BaseModel):
+    """The instants every series' `values` refer to: start, start + step, ..."""
+
+    start: datetime
+    step_seconds: int = Field(description="Each value is the average over this step.")
+    points: int
+
+
+class SeriesSummary(BaseModel):
+    """Computed at full resolution, so `max` is the true peak even when the averaged
+    `values` smooth it out. All fields are null if the series has no data."""
+
+    min: float | None
+    max: float | None
+    mean: float | None
+    peak_at: datetime | None = Field(
+        description="When `max` was first reached; null if the series is flat."
+    )
+    last: float | None = Field(description="Last value with data in the window.")
 
 
 class Series(BaseModel):
     labels: dict[str, str]
-    points: list[Point]
+    values: list[float | None] = Field(
+        description="One value per timeline point; null = no data at that time."
+    )
+    summary: SeriesSummary
 
 
 class MetricsResult(BaseModel):
     query: MetricsQuery
     unit: str
-    step_seconds: int = STEP_SECONDS
     rate_window: str = RATE_WINDOW
+    timeline: Timeline
     series: list[Series]
     truncated: bool = Field(
         description=f"True if more than {MAX_SERIES} series matched; the highest peaks are kept."

@@ -52,7 +52,7 @@ model ── JSON args ──▶ MetricsQuery (validated)            metrics/con
      keep_matching → sum_by_labels / histogram_quantile    metrics/aggregate.py
                             │
                             ▼
-     MetricsResult (public labels, rounded) ──▶ model      metrics/vocabulary.py
+     present: ≤30 averaged values + exact summary ──▶ model   metrics/presentation.py
 ```
 
 The model only chooses arguments. Everything after that is deterministic code with

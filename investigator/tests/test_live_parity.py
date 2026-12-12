@@ -1,8 +1,9 @@
 """Parity with the real Prometheus: our Python math must give the same numbers as PromQL.
 
-Runs only while the local lab is up; skipped otherwise. Each case runs the tool
-(frame + Python math) and an equivalent hand-written PromQL query on the same grid, then
-compares every point. A last test records a snapshot of the same window and checks it
+Runs only while the local lab is up; skipped otherwise. Each case runs the tool's
+computation stage (frame + Python math, full 30 s resolution, before any averaging or
+rounding for the model) and an equivalent hand-written PromQL query on the same grid,
+then compares every point. A last test records a snapshot of the same window and checks it
 answers exactly like the live backend.
 """
 
@@ -14,8 +15,8 @@ import pytest
 from fault_atlas.backends.base import align_to_grid
 from fault_atlas.backends.live import LiveBackend
 from fault_atlas.backends.snapshot import SnapshotBackend, record
-from fault_atlas.metrics.contracts import MetricsQuery, MetricsResult
-from fault_atlas.metrics.tool import query_metrics
+from fault_atlas.metrics.contracts import MetricsQuery
+from fault_atlas.metrics.tool import compute_metric, query_metrics
 from fault_atlas.metrics.vocabulary import to_public_labels
 
 PROMETHEUS = "http://127.0.0.1:9090"
@@ -83,23 +84,18 @@ def run_promql(promql: str) -> SeriesByLabels:
     return result
 
 
-def run_tool(backend, request: dict) -> MetricsResult:
-    query = MetricsQuery.model_validate({"start": START, "end": END, **request})
-    result = query_metrics(query, backend)
-    assert not result.truncated, "a parity case must not be truncated"
-    return result
+def make_query(request: dict) -> MetricsQuery:
+    return MetricsQuery.model_validate({"start": START, "end": END, **request})
 
 
-def as_series_by_labels(result: MetricsResult) -> SeriesByLabels:
-    return {
-        frozenset(series.labels.items()): [point.v for point in series.points]
-        for series in result.series
-    }
+def compute(backend, request: dict) -> SeriesByLabels:
+    computed = compute_metric(make_query(request), backend)
+    return {frozenset(to_public_labels(one.labels).items()): one.values for one in computed.series}
 
 
 @pytest.mark.parametrize(("request_", "promql"), CASES)
 def test_tool_matches_promql(request_, promql):
-    ours = as_series_by_labels(run_tool(LiveBackend(PROMETHEUS), request_))
+    ours = compute(LiveBackend(PROMETHEUS), request_)
     prometheus = run_promql(promql)
 
     assert ours.keys() == prometheus.keys()
@@ -107,8 +103,8 @@ def test_tool_matches_promql(request_, promql):
         for our_value, expected in zip(ours[labels], expected_values, strict=True):
             if expected is None:
                 assert our_value is None, labels
-            else:  # we round to 4 significant digits, hence the tolerance
-                assert our_value == pytest.approx(expected, rel=1e-3, abs=1e-9), labels
+            else:  # only float summation order may differ
+                assert our_value == pytest.approx(expected, rel=1e-6, abs=1e-12), labels
 
 
 def test_snapshot_answers_like_live(tmp_path):
@@ -116,4 +112,5 @@ def test_snapshot_answers_like_live(tmp_path):
     record(live, START, END, tmp_path)
     snapshot = SnapshotBackend(tmp_path)
     for request_, _ in CASES:
-        assert run_tool(snapshot, request_) == run_tool(live, request_)
+        query = make_query(request_)
+        assert query_metrics(query, snapshot) == query_metrics(query, live)
