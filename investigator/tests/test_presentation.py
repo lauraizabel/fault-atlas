@@ -16,20 +16,25 @@ T0 = 1796003700  # 2026-11-30T01:55:00Z, a multiple of 30
     ("point_count", "factor"),
     [
         (4, 1),  # short windows are shown as they are
-        (30, 1),
-        (60, 2),  # 30 min -> one value per minute
-        (241, 9),  # 2 h -> one value per 4.5 min, 27 values
+        (31, 1),
+        (60, 2),  # unaligned 30 min window
+        (61, 2),  # grid-aligned 30 min window (both ends included) -> one value per minute
+        (241, 8),  # 2 h -> one value per 4 min, 31 values
     ],
 )
 def test_downsample_factor(point_count, factor):
     assert downsample_factor(point_count) == factor
-    assert math.ceil(point_count / factor) <= MAX_DISPLAY_POINTS
+    assert math.ceil(point_count / factor) <= MAX_DISPLAY_POINTS + 1
 
 
 def test_downsample_averages_runs_and_skips_missing():
     values = [0.0, 1.0, None, 3.0, None, None, 5.0]
     #         [  0.5  ] [ 3.0   ] [ None   ] [5.0]  <- runs of 2; last run is shorter
     assert downsample(values, 2) == [0.5, 3.0, None, 5.0]
+
+
+def test_downsample_with_max_keeps_spikes():
+    assert downsample([48.0, 4800.0, 48.0, 48.0], 2, "max") == [4800.0, 48.0]
 
 
 def test_summary_keeps_the_true_peak_that_averaging_hides():
@@ -50,6 +55,19 @@ def test_flat_series_has_no_peak_time():
     assert summary.peak_at is None  # not "peak at the first instant"
 
 
+def test_float_noise_does_not_make_a_peak():
+    grid = TimeGrid(first_timestamp=T0, point_count=3)
+    noisy = AlignedSeries(labels={}, values=[2.0, 2.0000000000000004, 2.0])
+    assert summarize(noisy, grid).peak_at is None
+
+
+def test_series_appearing_mid_window_keeps_its_onset():
+    grid = TimeGrid(first_timestamp=T0, point_count=4)
+    appears = AlignedSeries(labels={}, values=[None, None, 0.05, 0.05])
+    onset = datetime(2026, 11, 30, 1, 56, 0, tzinfo=UTC)  # third instant
+    assert summarize(appears, grid).peak_at == onset
+
+
 def test_summary_of_a_series_without_data():
     grid = TimeGrid(first_timestamp=T0, point_count=2)
     summary = summarize(AlignedSeries(labels={}, values=[None, None]), grid)
@@ -67,5 +85,7 @@ def test_present_uses_one_timeline_and_rounds_to_3_digits():
 
     assert result.timeline.step_seconds == 60
     assert result.timeline.points == 30
+    assert result.timeline.end == datetime(2026, 11, 30, 2, 24, 30, tzinfo=UTC)
+    assert result.timeline.aggregation == "mean"
     assert result.series[0].labels == {"service": "checkout"}
     assert result.series[0].values == [0.0333] * 30

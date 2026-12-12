@@ -107,6 +107,22 @@ def test_tool_matches_promql(request_, promql):
                 assert our_value == pytest.approx(expected, rel=1e-6, abs=1e-12), labels
 
 
+def test_presented_summary_matches_promql():
+    """What the model actually reads: labels, rounding and the exact peak in the summary."""
+    request_, promql = CASES[0]
+    result = query_metrics(make_query(request_), LiveBackend(PROMETHEUS))
+    assert not result.truncated, "a parity case must not be truncated"
+
+    expected_max = {
+        labels: max(v for v in values if v is not None)
+        for labels, values in run_promql(promql).items()
+    }
+    shown_max = {frozenset(s.labels.items()): s.summary.max for s in result.series}
+    assert shown_max.keys() == expected_max.keys()
+    for labels, expected in expected_max.items():
+        assert shown_max[labels] == pytest.approx(expected, rel=5e-3), labels
+
+
 def test_snapshot_answers_like_live(tmp_path):
     live = LiveBackend(PROMETHEUS)
     record(live, START, END, tmp_path)

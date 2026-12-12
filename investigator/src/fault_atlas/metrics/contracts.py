@@ -14,7 +14,7 @@ This module is the boundary between the LLM and the telemetry. Three ideas shape
 
 from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
@@ -27,7 +27,8 @@ RATE_WINDOW = "2m"
 MAX_WINDOW = timedelta(hours=2)
 MAX_SERIES = 20
 MAX_DISPLAY_POINTS = 30
-"""Values per series in a result. Longer windows are averaged into wider steps."""
+"""Display steps per series (MAX_DISPLAY_POINTS + 1 values, since the grid includes both
+ends of the window). Longer windows are aggregated into wider steps."""
 
 
 class Signal(StrEnum):
@@ -126,11 +127,20 @@ class MetricsQuery(BaseModel):
 
 
 class Timeline(BaseModel):
-    """The instants every series' `values` refer to: start, start + step, ..."""
+    """The instants every series' `values` refer to: start, start + step, ..., end."""
 
     start: datetime
-    step_seconds: int = Field(description="Each value is the average over this step.")
+    end: datetime = Field(description="Time of the last value. It may be closer than one step.")
+    step_seconds: int = Field(
+        description="Each value covers this step from its time; the last may cover less."
+    )
     points: int
+    aggregation: Literal["mean", "max"] = Field(
+        description=(
+            "How raw 30 s points are combined into one value: mean for rates, max for "
+            "latency percentiles and error_ratio (averaging those would hide spikes)."
+        )
+    )
 
 
 class SeriesSummary(BaseModel):
