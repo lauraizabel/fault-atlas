@@ -5,12 +5,15 @@ this deterministic code produces the evidence. That split is what makes the agen
 testable: the tool is ordinary code with ordinary tests, and the model is judged
 separately (which queries it chose, and what it concluded).
 
-The pipeline, one step per function:
+Two stages, each testable on its own:
 
-    fetch frame -> keep matching series -> compute signal -> rank and limit -> format
+    compute_metric:  fetch frame -> keep matching series -> compute signal -> rank
+                     (full 30 s resolution; checked point by point against PromQL)
+    present:         limit series -> average into <= 30 points -> summarize -> format
+                     (what the model reads; see metrics/presentation.py)
 """
 
-from datetime import UTC, datetime
+from dataclasses import dataclass
 
 from fault_atlas.backends.base import AlignedSeries, FrameKind, MetricsBackend, TimeGrid
 from fault_atlas.metrics.aggregate import (
@@ -20,36 +23,29 @@ from fault_atlas.metrics.aggregate import (
     quantile_by_labels,
     sum_by_labels,
 )
-from fault_atlas.metrics.contracts import (
-    LATENCY_SIGNALS,
-    MAX_SERIES,
-    UNITS,
-    MetricsQuery,
-    MetricsResult,
-    Point,
-    Series,
-    Signal,
-)
-from fault_atlas.metrics.vocabulary import PROMETHEUS_LABEL, to_public_labels
-
-TOP_FINITE_BUCKET_MS = 15000.0
-SIGNIFICANT_DIGITS = 4
+from fault_atlas.metrics.contracts import LATENCY_SIGNALS, MetricsQuery, MetricsResult, Signal
+from fault_atlas.metrics.presentation import present
+from fault_atlas.metrics.vocabulary import PROMETHEUS_LABEL
 
 
 def query_metrics(query: MetricsQuery, backend: MetricsBackend) -> MetricsResult:
+    computed = compute_metric(query, backend)
+    return present(query, computed.grid, computed.series)
+
+
+@dataclass(frozen=True)
+class ComputedMetric:
+    """Every matching series at full resolution, highest peak first, none empty."""
+
+    grid: TimeGrid
+    series: list[AlignedSeries]
+
+
+def compute_metric(query: MetricsQuery, backend: MetricsBackend) -> ComputedMetric:
     frame = backend.fetch(_frame_kind_for(query.signal), query.start, query.end)
     relevant = keep_matching(frame.series, query)
     computed = _compute_signal(query, relevant, frame.grid.point_count)
-    ranked = _rank_by_peak(computed)
-    shown = ranked[:MAX_SERIES]
-
-    return MetricsResult(
-        query=query,
-        unit=UNITS[query.signal],
-        series=[_to_output_series(one, frame.grid) for one in shown],
-        truncated=len(ranked) > MAX_SERIES,
-        notes=_notes(query, ranked),
-    )
+    return ComputedMetric(grid=frame.grid, series=_rank_by_peak(computed))
 
 
 def _frame_kind_for(signal: Signal) -> FrameKind:
@@ -80,32 +76,3 @@ def _rank_by_peak(series: list[AlignedSeries]) -> list[AlignedSeries]:
     """Drop empty series; put the ones with the highest peak first."""
     with_data = [one for one in series if one.has_data()]
     return sorted(with_data, key=lambda one: one.peak(), reverse=True)
-
-
-def _to_output_series(series: AlignedSeries, grid: TimeGrid) -> Series:
-    points = [
-        Point(t=datetime.fromtimestamp(timestamp, UTC), v=_round(value))
-        for timestamp, value in zip(grid.timestamps(), series.values, strict=True)
-    ]
-    return Series(labels=to_public_labels(series.labels), points=points)
-
-
-def _round(value: float | None) -> float | None:
-    """Keep 4 significant digits: enough for diagnosis, and every digit costs tokens."""
-    if value is None:
-        return None
-    return float(f"{value:.{SIGNIFICANT_DIGITS}g}")
-
-
-def _notes(query: MetricsQuery, ranked: list[AlignedSeries]) -> list[str]:
-    """Hints for the model about how to read (or fix) this result."""
-    notes = []
-    if not ranked:
-        notes.append("No series matched. Check the service/operation names and span_kind.")
-    is_latency = query.signal in LATENCY_SIGNALS
-    if is_latency and any(one.peak() >= TOP_FINITE_BUCKET_MS for one in ranked):
-        notes.append(
-            "Some values hit 15000 ms, the top finite bucket: the real latency is at "
-            "least that, possibly much more."
-        )
-    return notes

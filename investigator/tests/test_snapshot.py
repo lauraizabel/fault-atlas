@@ -24,10 +24,7 @@ def run(backend, start=WINDOW_START, end=WINDOW_END, **request):
 
 def values_by_label(result) -> dict[str, list[float | None]]:
     """{"checkout": [1.0, ...]} for results grouped by a single label."""
-    return {
-        next(iter(series.labels.values())): [point.v for point in series.points]
-        for series in result.series
-    }
+    return {next(iter(series.labels.values())): series.values for series in result.series}
 
 
 @pytest.mark.parametrize("signal", list(Signal))

@@ -14,7 +14,7 @@ This module is the boundary between the LLM and the telemetry. Three ideas shape
 
 from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
@@ -26,6 +26,9 @@ RATE_WINDOW = "2m"
 
 MAX_WINDOW = timedelta(hours=2)
 MAX_SERIES = 20
+MAX_DISPLAY_POINTS = 30
+"""Display steps per series (MAX_DISPLAY_POINTS + 1 values, since the grid includes both
+ends of the window). Longer windows are aggregated into wider steps."""
 
 
 class Signal(StrEnum):
@@ -117,21 +120,55 @@ class MetricsQuery(BaseModel):
         return self
 
 
-class Point(BaseModel):
-    t: datetime
-    v: float | None = Field(description="null = no data at this time")
+# ------------------------------------------------------------------------------ output
+# The result is sent back to the model, so its shape is context engineering: every
+# character costs tokens and attention. Timestamps are written once (Timeline), each
+# series carries plain values on that timeline, and a summary gives the exact extremes.
+
+
+class Timeline(BaseModel):
+    """The instants every series' `values` refer to: start, start + step, ..., end."""
+
+    start: datetime
+    end: datetime = Field(description="Time of the last value. It may be closer than one step.")
+    step_seconds: int = Field(
+        description="Each value covers this step from its time; the last may cover less."
+    )
+    points: int
+    aggregation: Literal["mean", "max"] = Field(
+        description=(
+            "How raw 30 s points are combined into one value: mean for rates, max for "
+            "latency percentiles and error_ratio (averaging those would hide spikes)."
+        )
+    )
+
+
+class SeriesSummary(BaseModel):
+    """Computed at full resolution, so `max` is the true peak even when the averaged
+    `values` smooth it out. All fields are null if the series has no data."""
+
+    min: float | None
+    max: float | None
+    mean: float | None
+    peak_at: datetime | None = Field(
+        description="When `max` was first reached; null if the series is flat."
+    )
+    last: float | None = Field(description="Last value with data in the window.")
 
 
 class Series(BaseModel):
     labels: dict[str, str]
-    points: list[Point]
+    values: list[float | None] = Field(
+        description="One value per timeline point; null = no data at that time."
+    )
+    summary: SeriesSummary
 
 
 class MetricsResult(BaseModel):
     query: MetricsQuery
     unit: str
-    step_seconds: int = STEP_SECONDS
     rate_window: str = RATE_WINDOW
+    timeline: Timeline
     series: list[Series]
     truncated: bool = Field(
         description=f"True if more than {MAX_SERIES} series matched; the highest peaks are kept."
