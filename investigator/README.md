@@ -16,6 +16,22 @@ python3 -m venv .venv
 .venv/bin/pyright            # type checking   (like tsc --noEmit)
 ```
 
+## Snapshots
+
+Every experiment run records one automatically: `experiments/run-001.sh` writes
+`captures/runs/<run-id>/snapshot/` at the end (a `--dry-run` records the last 5 minutes,
+which doubles as a no-fault control). That folder is the only part of a run meant for
+the agent. `ground_truth.jsonl`, `manifest.json` and the raw `capture/` beside it are
+private. Snapshots are gitignored, and must be reviewed for host data before being
+published.
+
+To record one by hand while Prometheus still holds the window:
+
+```bash
+.venv/bin/python -m fault_atlas.backends.snapshot record \
+  --start 2026-11-30T01:55:20Z --end 2026-11-30T02:25:23Z --out ../captures/snapshots/NAME
+```
+
 ## How a query flows
 
 ```
