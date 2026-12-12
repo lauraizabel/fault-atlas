@@ -8,6 +8,11 @@
 #        experiments/run-001.sh --dry-run   # preflight + capture of the last 5 min, no flag change
 #
 # The flag is restored by an EXIT trap on success, error or Ctrl-C.
+#
+# Output in captures/runs/<run-id>/ (gitignored):
+#   manifest.json, ground_truth.jsonl, controller.log  PRIVATE: never shown to the agent
+#   capture/    raw evidence from the three backends   PRIVATE, unsanitized
+#   snapshot/   what the agent's SnapshotBackend reads (metrics only for now)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,6 +46,22 @@ truth() { jq -nc --arg ts "$(now)" --arg event "$1" --arg detail "${2:-}" \
   '{ts: $ts, event: $event, detail: $detail}' >> "$OUT/ground_truth.jsonl"; }
 pause_min() { log "waiting $1 min ($2)"; sleep $(( $1 * 60 )); }
 
+# Record the agent-facing snapshot through the investigator's LiveBackend, so it holds
+# exactly what the live tool would have seen. A failure here does not fail the run:
+# capture/ already holds the raw evidence, and the snapshot can be recorded later with
+#   investigator/.venv/bin/python -m fault_atlas.backends.snapshot record ...
+# while Prometheus still retains the window.
+record_snapshot() {
+  local python="$ROOT/investigator/.venv/bin/python"
+  if [[ ! -x $python ]]; then
+    log "snapshot skipped: investigator/.venv missing (see investigator/README.md)"
+    return 0
+  fi
+  "$python" -m fault_atlas.backends.snapshot record \
+      --start "$1" --end "$2" --out "$OUT/snapshot" | tee -a "$OUT/controller.log" \
+    || log "snapshot FAILED; capture/ is complete, record it manually"
+}
+
 FAULT_ACTIVE=0
 cleanup() {
   local rc=$?
@@ -72,15 +93,16 @@ jq -n --arg run "$RUN_ID" --arg tag "$UPSTREAM_TAG" --arg commit "$UPSTREAM_COMM
   --argjson dry "$DRY_RUN" '{
     run_id: $run, dry_run: ($dry == 1),
     upstream: {tag: $tag, commit: $commit, mode: "minimal"},
-    deviations: ["product-catalog GOMEMLIMIT=48MiB, memory 64M (infra/compose.fault-atlas.yaml)"],
+    deviations: ["memory limits and product-catalog GOMEMLIMIT: see infra/compose.fault-atlas.yaml"],
     load: {generator: "upstream locust, 5 users, autostart"},
     fault: {flag: $flag, variant: $variant},
     planned_minutes: {baseline: $b, fault: $f, recovery: $r}
   }' > "$OUT/manifest.json"
 
 if [[ $DRY_RUN == 1 ]]; then
-  start=$(date -u -d '-5 min' +%Y-%m-%dT%H:%M:%SZ)
-  "$ROOT/experiments/capture.sh" "$OUT/capture" "$start" "$(now)" | tee -a "$OUT/controller.log"
+  start=$(date -u -d '-5 min' +%Y-%m-%dT%H:%M:%SZ); end=$(now)
+  "$ROOT/experiments/capture.sh" "$OUT/capture" "$start" "$end" | tee -a "$OUT/controller.log"
+  record_snapshot "$start" "$end"
   log "dry run complete; flag untouched"
   exit 0
 fi
@@ -100,6 +122,8 @@ truth fault_restored "normal"
 pause_min "$RECOVERY_MIN" recovery
 truth recovery_end
 
-"$ROOT/experiments/capture.sh" "$OUT/capture" "$T0" "$(now)" | tee -a "$OUT/controller.log"
+T_END=$(now)
+"$ROOT/experiments/capture.sh" "$OUT/capture" "$T0" "$T_END" | tee -a "$OUT/controller.log"
+record_snapshot "$T0" "$T_END"
 "$ROOT/infra/demo.sh" verify | tee -a "$OUT/controller.log"
 log "run complete"
